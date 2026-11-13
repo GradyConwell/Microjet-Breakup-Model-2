@@ -98,9 +98,10 @@ std::string acousticWaveParameterRows(const AcousticWave& wave) {
                        "acoustic_frequency,{},MHz\n"
                        "acoustic_node_spacing,{},um\n"
                        "acoustic_node_velocity,{},m/s\n"
-                       "acoustic_node_start,{},um\n",
+                       "acoustic_node_start,{},um\n"
+                       "acoustic_energy_density,{},J/m^3\n",
                        s.actsOnJet, s.actsOnDrops, s.pressureAmplitude, wave.frequency * 1e-6, wave.nodeSpacing * 1e6,
-                       s.patternVelocity, s.nodePositionAtStart * 1e6);
+                       s.patternVelocity, s.nodePositionAtStart * 1e6, wave.energyDensity);
 }
 
 std::string describeAcousticWave(const AcousticWave& wave) {

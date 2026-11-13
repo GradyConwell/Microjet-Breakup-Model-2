@@ -33,24 +33,78 @@
 //   neck.csv      minimum neck radius after every integrator step (for the Fig. 6 power law)
 //   acoustic.txt  the acoustic wave used for the run
 //   parameters.csv  model and acoustic inputs as quantity,value,unit (read by plotJetProfile.py)
+//
+// REMOTE CONTROL  Any input declared with parameter("name", default) can be set without recompiling through the
+// environment variable MICROJET_<name>, e.g.  MICROJET_jetVelocity=5.6 MICROJET_pressureAmplitude=3000 ./microjet
+// MICROJET_runDirectory=<path> writes the output there instead of results/<timestamp>. See sweep.py.
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <format> // and let there be python style text formatting.
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <random>
+#include <set>
 #include <vector>
 #include <heyoka/heyoka.hpp> // ODE library
 
 #include "acousticForcing.hpp"
 
+#ifdef _WIN32
+#define environ _environ // <cstdlib>
+#else
+extern char** environ; // POSIX: the process environment
+#endif
+
 using namespace std;
 using namespace heyoka;
 constexpr double PI = numbers::pi;
+
+// REMOTE CONTROL ======================================================================================================
+// Inputs are read here, during static initialisation, so every derived scale below follows an override automatically.
+set<string>& remoteControlNames() { static set<string> names; return names; }
+
+const char* remoteControlOverride(const string& name) {
+    remoteControlNames().insert(name);
+    return getenv(("MICROJET_" + name).c_str());
+}
+
+double parameter(const string& name, double defaultValue) {
+    const char* text = remoteControlOverride(name);
+    if (!text) return defaultValue;
+    char* end = nullptr;
+    const double value = strtod(text, &end);
+    if (end == text || *end != '\0') {
+        cerr << "MICROJET_" << name << "=" << text << " is not a number\n";
+        exit(1);
+    }
+    return value;
+}
+
+string parameter(const string& name, const char* defaultValue) {
+    const char* text = remoteControlOverride(name);
+    return text ? text : defaultValue;
+}
+
+// Echoes every MICROJET_* override; stops on one that names no input (a typo would otherwise be ignored silently).
+void reportRemoteControl() {
+    for (char** entry = environ; *entry; entry++) {
+        const string variable = *entry;
+        if (!variable.starts_with("MICROJET_")) continue;
+        const string name = variable.substr(9, variable.find('=') - 9);
+        if (!remoteControlNames().contains(name)) {
+            cerr << "Unknown remote-control input MICROJET_" << name << "\n";
+            exit(1);
+        }
+        cout << "Remote control: " << variable.substr(9) << "\n";
+    }
+}
+// =====================================================================================================================
 
 // Physical inputs (SI) defaults for: 40% w/w glycerol-saline microjet, Van Hoeve et al. (2010) Sec. III.A
 //const double liquidDensity = 1098.0;   // kg/m^3
@@ -60,12 +114,26 @@ constexpr double PI = numbers::pi;
 //const double jetVelocity = 5.4;        // m/s, at the nozzle
 //const double nozzleModulation = 0.005; // amplitude of the nozzle radius modulation, as a fraction of h0 (paper: 0.005)
 
-const double liquidDensity = 1098.0;   // kg/m^3
-const double surfaceTension = 0.0679;  // N/m
-const double viscosity = 3.65e-3;      // Pa s
-const double jetRadius = 18.5e-6;      // m, unperturbed radius h0: the length scale
-const double jetVelocity = 5.4;        // m/s, at the nozzle
-const double nozzleModulation = 0.005; // amplitude of the nozzle radius modulation, as a fraction of h0 (paper: 0.005)
+const double liquidDensity = parameter("liquidDensity", 1098.0);      // kg/m^3
+const double surfaceTension = parameter("surfaceTension", 0.0679);    // N/m
+const double viscosity = parameter("viscosity", 3.65e-3);             // Pa s
+const double jetRadius = parameter("jetRadius", 18.5e-6);             // m, unperturbed radius h0: the length scale
+const double jetVelocity = parameter("jetVelocity", 5.4);             // m/s, at the nozzle
+const double nozzleModulation = parameter("nozzleModulation", 0.005); // nozzle radius modulation / h0 (paper: 0.005)
+
+// FLOW-RATE NOISE =====================================================================================================
+// The supply never delivers a perfectly steady flow. The nozzle flow rate is Q0 (1 + n(t)), with n(t) white pressure
+// noise filtered by the hydraulic RC of the feed line: a first-order low-pass spectrum S(f) ~ 1 / (1 + (f / fc)^2).
+// n(t) is synthesised as a sum of sinusoids with random (log-uniform) frequencies in [fMin, fMax] and random phases,
+// weighted to follow S(f), then scaled so that max |n| over the run is exactly flowRateNoise. Being smooth, it can sit
+// inside the Taylor integrator as an analytic function of t. flowRateNoise = 0 gives the noise-free model.
+const double flowRateNoise = parameter("flowRateNoise", 0.01);                          // in %, peak |dQ / Q0|
+const int flowRateNoiseSeed = int(parameter("flowRateNoiseSeed", 1));                   // same realisation
+const double flowRateNoiseCorner = parameter("flowRateNoiseCorner", 20e3);              // Hz, fc of the feed line
+const double flowRateNoiseMinFrequency = parameter("flowRateNoiseMinFrequency", 1e3);   // Hz, ~1 / run time
+const double flowRateNoiseMaxFrequency = parameter("flowRateNoiseMaxFrequency", 100e3); // Hz, beyond Rayleigh cut-off
+constexpr int flowRateNoiseModeCount = 32;
+// =====================================================================================================================
 
 // Scales and dimensionless groups
 const double capillaryTime = sqrt(liquidDensity * jetRadius * jetRadius * jetRadius / surfaceTension); // s, ~10 µs
@@ -76,11 +144,11 @@ const double meanNozzleVelocity = jetVelocity / velocityScale; // U = sqrt(We)
 const double forcingAngularFrequency = meanNozzleVelocity / sqrt(2.0);
 
 // Numerical settings
-const int cellCount = 1000;                  // cells from nozzle to tip, as in the paper
+const int cellCount = 500;                  // cells from nozzle to tip, as in the paper
 const double pinchRadius = 100e-9 / jetRadius; // neck radius at which the jet pinches off, 100 nm
 const double coalescenceGap = 0.005;         // gap below which approaching objects coalesce
 const double frameInterval = 1e-6 / capillaryTime; // 1 µs between output frames
-double endTime = 400e-6 / capillaryTime;     // override with ./microjet <end time in µs>
+double endTime = parameter("endTime_us", 400.0) * 1e-6 / capillaryTime; // or ./microjet <end time in µs>
 
 // Conversion of model units to output units
 const double toMicrometres = jetRadius * 1e6, toMicroseconds = capillaryTime * 1e6, toMetresPerSecond = velocityScale;
@@ -120,6 +188,40 @@ Time nozzleSquaredRadius(const Time& time) {
     return nozzleRadius * nozzleRadius;
 }
 
+// FLOW-RATE NOISE: n(t) = sum of amplitude sin(angularFrequency t + phase), in model units. Set in main().
+struct NoiseMode { double amplitude, angularFrequency, phase; };
+vector<NoiseMode> flowRateNoiseModes;
+
+vector<NoiseMode> synthesiseFlowRateNoise(double duration) {
+    if (flowRateNoise <= 0.0) return {};
+    mt19937_64 generator(flowRateNoiseSeed);
+    uniform_real_distribution<double> unit(0.0, 1.0);
+    vector<NoiseMode> modes(flowRateNoiseModeCount);
+    for (NoiseMode& mode : modes) {
+        // log-uniform frequencies sample df ~ f, so amplitude^2 ~ S(f) f keeps the spectrum S(f)
+        const double f = flowRateNoiseMinFrequency * pow(flowRateNoiseMaxFrequency / flowRateNoiseMinFrequency, unit(generator));
+        mode = {sqrt(f / (1.0 + pow(f / flowRateNoiseCorner, 2))), 2.0 * PI * f * capillaryTime, 2.0 * PI * unit(generator)};
+    }
+    double peak = 0.0; // max |n| over the run, sampled 20 times per period of the fastest mode
+    const double sampleStep = 0.05 / (flowRateNoiseMaxFrequency * capillaryTime);
+    for (double t = 0.0; t <= duration; t += sampleStep) {
+        double n = 0.0;
+        for (const NoiseMode& mode : modes) n += mode.amplitude * sin(mode.angularFrequency * t + mode.phase);
+        peak = max(peak, abs(n));
+    }
+    for (NoiseMode& mode : modes) mode.amplitude *= flowRateNoise / peak;
+    return modes;
+}
+
+// Nozzle velocity: flow rate U (1 + n(t)) through the nozzle area h^2.
+template <class Time>
+Time nozzleVelocity(const Time& time) {
+    Time relativeFlowRate(1.0);
+    for (const NoiseMode& mode : flowRateNoiseModes)
+        relativeFlowRate = relativeFlowRate + mode.amplitude * sin(mode.angularFrequency * time + mode.phase);
+    return meanNozzleVelocity * relativeFlowRate / nozzleSquaredRadius(time);
+}
+
 // Slender-jet equations
 // Capillary tension G = h^2 K = a^2 (1 + a''/2) / (a + a'^2/4)^(3/2) at a cell, from a at the cell and its neighbours.
 expression capillaryTension(const expression& aBehind, const expression& aHere, const expression& aAhead,
@@ -135,7 +237,7 @@ taylor_adaptive<double> buildJetIntegrator(vector<double> initialState, const Ac
     for (int i = 0; i < stateSize; i++) x[i] = make_vars("x" + to_string(i));
 
     const auto nozzleA = nozzleSquaredRadius(heyoka::time);
-    const auto nozzleV = meanNozzleVelocity / nozzleA;
+    const auto nozzleV = nozzleVelocity(heyoka::time);
     const auto length = x[jetLengthIndex], tipVelocity = x[faceVelocityIndex(cellCount)];
     const auto dz = length / double(cellCount);
     // Ghost cells pin a = a_nozzle at z = 0 and a = 0 at the tip
@@ -208,7 +310,7 @@ bool isPhysical(JetState jet) {
 void remapGrid(JetState jet, double time, double newLength) {
     const double oldLength = jet.length(), dz = jet.cellWidth();
     vector<double> a(jet.values, jet.values + cellCount), v(cellCount + 1);
-    v[0] = meanNozzleVelocity / nozzleSquaredRadius(time);
+    v[0] = nozzleVelocity(time);
     for (int face = 1; face <= cellCount; face++) v[face] = jet.faceVelocity(face);
 
     auto squaredRadiusAt = [&](double z) { // from the cell centres, with a = 0 at the tip
@@ -319,6 +421,10 @@ void advanceDrops(vector<Drop>& drops, double toTime, const AcousticWave& acoust
 // Output
 
 filesystem::path createRunDirectory() {
+    if (const string chosen = parameter("runDirectory", ""); !chosen.empty()) { // REMOTE CONTROL
+        filesystem::create_directories(chosen);
+        return chosen;
+    }
     char stamp[32];
     const time_t now = std::time(nullptr);
     strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", localtime(&now));
@@ -367,10 +473,12 @@ string runParameterRows() {
     return format("quantity,value,unit\n"
                   "nozzle_radius,{},um\njet_velocity,{},m/s\nforcing_frequency,{},kHz\nnozzle_modulation,{},\n"
                   "liquid_density,{},kg/m^3\nsurface_tension,{},N/m\nviscosity,{},mPa s\nohnesorge,{},\nweber,{},\n"
-                  "capillary_time,{},us\ncell_count,{},\npinch_radius,{},nm\n",
+                  "capillary_time,{},us\ncell_count,{},\npinch_radius,{},nm\n"
+                  "flow_rate_noise,{},\nflow_rate_noise_seed,{},\nflow_rate_noise_corner,{},kHz\nend_time,{},us\n",
                   jetRadius * 1e6, jetVelocity, forcingAngularFrequency / (2 * PI) / capillaryTime * 1e-3,
                   nozzleModulation, liquidDensity, surfaceTension, viscosity * 1e3, ohnesorgeNumber,
-                  meanNozzleVelocity * meanNozzleVelocity, toMicroseconds, cellCount, pinchRadius * jetRadius * 1e9);
+                  meanNozzleVelocity * meanNozzleVelocity, toMicroseconds, cellCount, pinchRadius * jetRadius * 1e9,
+                  flowRateNoise, flowRateNoiseSeed, flowRateNoiseCorner * 1e-3, endTime * toMicroseconds);
 }
 
 double secondsSince(chrono::steady_clock::time_point start) {
@@ -382,20 +490,33 @@ double secondsSince(chrono::steady_clock::time_point start) {
 int main(int argc, char** argv) {
     cout << unitbuf;
     if (argc > 1) endTime = stod(argv[1]) * 1e-6 / capillaryTime;
+    flowRateNoiseModes = synthesiseFlowRateNoise(endTime);
+
+    // ACOUSTIC STANDING WAVE: settings (acousticForcing.hpp), each one remote-controllable under its own name
+    AcousticWaveSettings acousticSettings = demoAcousticWave;
+    acousticSettings.actsOnJet = parameter("actsOnJet", acousticSettings.actsOnJet) != 0.0;
+    acousticSettings.actsOnDrops = parameter("actsOnDrops", acousticSettings.actsOnDrops) != 0.0;
+    acousticSettings.pressureAmplitude = parameter("pressureAmplitude", acousticSettings.pressureAmplitude);
+    acousticSettings.dropletSpacing = parameter("dropletSpacing", acousticSettings.dropletSpacing);
+    acousticSettings.pressureNodesPerDropletSpacing =
+        int(parameter("pressureNodesPerDropletSpacing", acousticSettings.pressureNodesPerDropletSpacing));
+    acousticSettings.patternVelocity = parameter("patternVelocity", acousticSettings.patternVelocity);
+    acousticSettings.nodePositionAtStart = parameter("nodePositionAtStart", acousticSettings.nodePositionAtStart);
+
     const auto runDirectory = createRunDirectory();
+    reportRemoteControl(); // after the last parameter() call
     OutputFiles output(runDirectory);
     ofstream parameterFile(runDirectory / "parameters.csv");
     parameterFile << runParameterRows();
 
-    // ACOUSTIC STANDING WAVE: settings (acousticWave.hpp)
-    const AcousticWave acousticWave = makeAcousticWave(demoAcousticWave, liquidDensity, jetRadius, capillaryTime);
+    const AcousticWave acousticWave = makeAcousticWave(acousticSettings, liquidDensity, jetRadius, capillaryTime);
     ofstream(runDirectory / "acoustic.txt") << describeAcousticWave(acousticWave);
     parameterFile << acousticWaveParameterRows(acousticWave);
     parameterFile.close();
 
-    cout << format("Oh = {:.4f}, We = {:.3f}, tc = {:.3f} us, f = {:.2f} kHz, N = {}\n", ohnesorgeNumber,
-                   meanNozzleVelocity * meanNozzleVelocity, toMicroseconds,
-                   forcingAngularFrequency / (2 * PI) / capillaryTime * 1e-3, cellCount)
+    cout << format("Oh = {:.4f}, We = {:.3f}, tc = {:.3f} us, f = {:.2f} kHz, N = {}, flow-rate noise +-{:.1f}%\n",
+                   ohnesorgeNumber, meanNozzleVelocity * meanNozzleVelocity, toMicroseconds,
+                   forcingAngularFrequency / (2 * PI) / capillaryTime * 1e-3, cellCount, 100 * flowRateNoise)
          << describeAcousticWave(acousticWave) << "Output: " << runDirectory.string() << "\n";
 
     const auto start = chrono::steady_clock::now();

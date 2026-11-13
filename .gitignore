@@ -12,3 +12,9 @@ __pycache__/
 
 # Simulation output
 results/
+
+# Sweep output (sweep.py)
+sweeps/
+design.py
+sweep.py
+SWEEPS.md
