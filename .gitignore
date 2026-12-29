@@ -18,3 +18,4 @@ sweeps/
 design.py
 sweep.py
 SWEEPS.md
+plotSweepFigure.py

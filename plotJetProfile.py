@@ -404,6 +404,11 @@ def render(fig, run, s):
     times = panelTimes(run, s)
     frames = [run.frameIndex(t) for t in times]
     zStart, zEnd = s.domainStart, domainEnd(run, frames, s)
+    # The r axis must fit the largest drop or jet bulge, or the filled shapes are clipped flat at the panel edge
+    tallest = max(max(run.dropsInFrame(f)[1], default=0.0) for f in frames)
+    tallest = max(tallest, max(float(run.radii[f].max()) for f in frames))
+    if tallest > s.radiusLimit:
+        s = replace(s, radiusLimit=10.0 * math.ceil(tallest / 10.0))
 
     # Layout in inches; with trueScale, µm per inch is the same in r and z
     plotWidth = s.figureWidth - s.leftMargin - s.rightMargin
