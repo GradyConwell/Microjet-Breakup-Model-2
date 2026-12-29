@@ -147,6 +147,13 @@ const double forcingAngularFrequency = meanNozzleVelocity / sqrt(2.0);
 const int cellCount = 500;                  // cells from nozzle to tip, as in the paper
 const double pinchRadius = 100e-9 / jetRadius; // neck radius at which the jet pinches off, 100 nm
 const double coalescenceGap = 0.005;         // gap below which approaching objects coalesce
+// FRONT VISCOSITY: where fast liquid runs into the slow bulb at the tip, the velocity drops across a front about 3 Oh
+// wide (in units of h0 over the velocity jump). In water that is thinner than a cell; the centred scheme then rings from
+// cell to cell until one cell is driven to zero. The von Neumann-Richtmyer remedy spreads the front over a few cells: an
+// extra viscous tension that grows with the velocity drop per cell. It acts only under strong compression, is a tension
+// like the others (so mass and momentum are untouched), and fades as the grid is refined. 0 = off, the original scheme.
+const double frontViscosity = parameter("frontViscosity", 1.0);
+constexpr double frontVelocityDrop = 1.0;    // velocity drop per cell (uc) above which it takes hold
 const double frameInterval = 1e-6 / capillaryTime; // 1 µs between output frames
 double endTime = parameter("endTime_us", 400.0) * 1e-6 / capillaryTime; // or ./microjet <end time in µs>
 
@@ -174,6 +181,7 @@ struct JetState {
 // A detached drop: volume, momentum (volume * velocity) and centre of mass `position` at `time`.
 struct Drop {
     double volume, momentum, position, time;
+    double freeUntil = 0.0; // the tip cannot catch the drop before this time, unless the two have parted since pinch-off
     double velocity() const { return momentum / volume; }
     double radius() const { return cbrt(3.0 * volume / (4.0 * PI)); }
     double rearEdge() const { return position - radius(); }
@@ -252,6 +260,12 @@ taylor_adaptive<double> buildJetIntegrator(vector<double> initialState, const Ac
     for (int cell = 0; cell < cellCount; cell++) {
         capillary[cell] = capillaryTension(a(cell - 1), a(cell), a(cell + 1), dz);
         viscous[cell] = a(cell) * (v(cell + 1) - v(cell)) / dz; // viscous tension / 3 Oh
+        if (frontViscosity > 0.0) { // FRONT VISCOSITY: 3 Oh -> 3 Oh + C dz drop, for drop >> frontVelocityDrop
+            auto drop = v(cell) - v(cell + 1);
+            auto size = sqrt(drop * drop + frontVelocityDrop * frontVelocityDrop);
+            auto smoothDrop = 0.5 * drop * drop * (1.0 + drop / size) / size; // -> drop if > 0, -> 0 if < 0, no linear part
+            viscous[cell] = viscous[cell] * (1.0 + frontViscosity / (3.0 * ohnesorgeNumber) * dz * smoothDrop);
+        }
     }
     massFlux[0] = nozzleA * nozzleV;          // inflow
     massFlux[cellCount] = expression(0.0);    // the tip moves with the fluid
@@ -285,7 +299,7 @@ taylor_adaptive<double> buildJetIntegrator(vector<double> initialState, const Ac
 
     // Terminal events stop the integrator exactly when a cell reaches the pinch-off radius
     vector<taylor_adaptive<double>::t_event_t> pinchEvents;
-    for (int cell = 3; cell < cellCount - 3; cell++)
+    for (int cell = 3; cell < cellCount; cell++) // including the last cells, see findThinTipCell()
         pinchEvents.emplace_back(x[squaredRadiusIndex(cell)] - pinchRadius * pinchRadius,
                                  kw::direction = event_direction::negative);
     return taylor_adaptive<double>{odes, std::move(initialState), kw::tol = 1e-10, kw::compact_mode = true,
@@ -350,7 +364,7 @@ int findNeck(JetState jet, double maxNeckRadius) {
 // The cells downstream of the neck become a drop, and the jet is shortened to end at the neck.
 Drop pinchOff(JetState jet, int neckCell, double time) {
     const double dz = jet.cellWidth();
-    Drop drop{0.0, 0.0, 0.0, time};
+    Drop drop{0.0, 0.0, 0.0, time, time + 1.0};
     for (int cell = neckCell + 1; cell < cellCount; cell++) {
         const double cellVolume = PI * jet.squaredRadius(cell) * dz;
         drop.volume += cellVolume;
@@ -362,10 +376,36 @@ Drop pinchOff(JetState jet, int neckCell, double time) {
     return drop;
 }
 
-// Index of a slower drop the jet tip has reached; -1 if none.
-int findDropCaughtByTip(JetState jet, const vector<Drop>& drops) {
-    for (size_t i = 0; i < drops.size(); i++)
-        if (drops[i].rearEdge() - jet.length() < coalescenceGap && jet.tipVelocity() > drops[i].velocity()) return int(i);
+// The cell nearest the tip that has thinned to maxRadius without being a neck to findNeck(): one of the last three cells,
+// or a thread with no real bulge downstream. Left alone, it would run on through zero. -1 if none.
+int findThinTipCell(JetState jet, double maxRadius) {
+    for (int cell = cellCount - 1; cell > 2; cell--)
+        if (jet.squaredRadius(cell) <= maxRadius * maxRadius) return cell;
+    return -1;
+}
+
+// Cuts the jet at the upstream face of `thinCell` and returns what was beyond it.
+Drop cutTip(JetState jet, int thinCell, double time) {
+    const double dz = jet.cellWidth();
+    Drop piece{0.0, 0.0, 0.0, time, time + 1.0};
+    for (int cell = thinCell; cell < cellCount; cell++) {
+        const double cellVolume = PI * jet.squaredRadius(cell) * dz;
+        piece.volume += cellVolume;
+        piece.momentum += cellVolume * 0.5 * (jet.faceVelocity(cell) + jet.faceVelocity(cell + 1));
+        piece.position += cellVolume * (cell + 0.5) * dz;
+    }
+    piece.position /= piece.volume;
+    remapGrid(jet, time, thinCell * dz);
+    return piece;
+}
+
+// Index of a slower drop the jet tip has reached; -1 if none. A drop is not a sphere yet when it pinches off, so its
+// sphere can overlap the tip it has just left. That is not a catch: the two must first part, or stay in touch for one tc.
+int findDropCaughtByTip(JetState jet, vector<Drop>& drops) {
+    for (size_t i = 0; i < drops.size(); i++) {
+        if (drops[i].rearEdge() - jet.length() >= coalescenceGap) drops[i].freeUntil = 0.0;
+        else if (jet.tipVelocity() > drops[i].velocity() && drops[i].time >= drops[i].freeUntil) return int(i);
+    }
     return -1;
 }
 
@@ -553,6 +593,19 @@ int main(int argc, char** argv) {
                            t * toMicroseconds, jet.length() * toMicrometres, drop.radius() * toMicrometres,
                            drop.velocity() * toMetresPerSecond);
             pinchCount++;
+            continue;
+        }
+        if (int thinCell = findThinTipCell(jet, pinchRadius * (1.0 + 1e-6)); thinCell >= 0) {
+            // A piece of drop size (R > 10 pinch radii, as in findNeck) leaves as a drop; a shred goes back into the tip
+            const Drop piece = cutTip(jet, thinCell, t);
+            if (piece.radius() > 10.0 * pinchRadius) {
+                drops.push_back(piece);
+                output.writeEvent("pinch", t, piece);
+                pinchCount++;
+            } else {
+                absorbDropIntoTip(jet, piece);
+            }
+            jetIntegrator.reset_cooldowns(); // the cells have changed: let every pinch event fire again
             continue;
         }
         if (caughtDrop >= 0) {
