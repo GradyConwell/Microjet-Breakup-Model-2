@@ -135,6 +135,24 @@ const double flowRateNoiseMaxFrequency = parameter("flowRateNoiseMaxFrequency", 
 constexpr int flowRateNoiseModeCount = 32;
 // =====================================================================================================================
 
+// STARTING RIPPLE =====================================================================================================
+// An unforced jet breaks up because it leaves the nozzle with a tiny surface ripple that grows. startingRipple is the
+// size of that ripple: the rms radius disturbance at the nozzle, in metres, counting only the part that grows, spread
+// evenly over the unstable wavenumbers. It is added on top of the nozzle modulation and the flow-rate noise, so set
+// nozzleModulation and flowRateNoise to 0 for an unforced jet. startingRipple = 0 (default) is the original model.
+//
+// Setting it: measure the mean breakup length Lb of the unforced jet on the real nozzle, then
+//   startingRipple = h0 exp(-Lb / (vjet tc (sqrt(8) + 6 Oh)))
+// (fastest linear growth from the nozzle to pinch-off). Lb depends on its logarithm, so this is good to a factor, not
+// to a percent. The thermal estimate printed at start-up, sqrt(kB T / (2 sqrt(2) pi^2 gamma)) ~ 0.05 nm, is the start
+// inside the breakup-length law of Kooij et al. (arXiv:2412.15974): a floor for a quiet, smooth nozzle, not a
+// prediction for a given nozzle. Use jets with rho h0 vjet^2 / gamma above ~16: slower water jets break up early by
+// themselves, as the recoiling tip disturbs the jet behind it, so their Lb says little about the ripple.
+const double startingRipple = parameter("startingRipple", 0.0);           // m, rms; 0 = off
+const int startingRippleSeed = int(parameter("startingRippleSeed", 1));   // same realisation
+constexpr int startingRippleModeCount = 60;
+// =====================================================================================================================
+
 // Scales and dimensionless groups
 const double capillaryTime = sqrt(liquidDensity * jetRadius * jetRadius * jetRadius / surfaceTension); // s, ~10 µs
 const double velocityScale = jetRadius / capillaryTime;                                // m/s
@@ -218,6 +236,24 @@ vector<NoiseMode> synthesiseFlowRateNoise(double duration) {
         peak = max(peak, abs(n));
     }
     for (NoiseMode& mode : modes) mode.amplitude *= flowRateNoise / peak;
+    return modes;
+}
+
+// STARTING RIPPLE: extra modes of n(t) whose growing part has an rms radius amplitude of startingRipple.
+// A velocity disturbance U n at fixed nozzle radius splits into a growing and a decaying ripple of equal size. With the
+// growth rates W+- of W^2 + 3 Oh k^2 W = k^2 (1 - k^2) / 2, the growing one has radius amplitude A = n k U / (2 (W+ - W-)).
+vector<NoiseMode> synthesiseStartingRipple() {
+    if (startingRipple <= 0.0) return {};
+    mt19937_64 generator(startingRippleSeed);
+    uniform_real_distribution<double> unit(0.0, 1.0);
+    vector<NoiseMode> modes(startingRippleModeCount);
+    const double kMin = 0.2, kMax = 1.0; // unstable wavenumbers, times h0 (longer waves barely grow)
+    const double amplitude = startingRipple / jetRadius * sqrt(2.0 / startingRippleModeCount); // radius, each mode
+    for (int i = 0; i < startingRippleModeCount; i++) { // one random wavenumber in each of equal bands
+        const double k = kMin + (kMax - kMin) * (i + unit(generator)) / startingRippleModeCount;
+        const double growthRateGap = k * sqrt(2.0 * (1.0 - k * k) + pow(3.0 * ohnesorgeNumber * k, 2)); // W+ - W-
+        modes[i] = {2.0 * amplitude * growthRateGap / (k * meanNozzleVelocity), k * meanNozzleVelocity, 2.0 * PI * unit(generator)};
+    }
     return modes;
 }
 
@@ -514,11 +550,13 @@ string runParameterRows() {
                   "nozzle_radius,{},um\njet_velocity,{},m/s\nforcing_frequency,{},kHz\nnozzle_modulation,{},\n"
                   "liquid_density,{},kg/m^3\nsurface_tension,{},N/m\nviscosity,{},mPa s\nohnesorge,{},\nweber,{},\n"
                   "capillary_time,{},us\ncell_count,{},\npinch_radius,{},nm\n"
-                  "flow_rate_noise,{},\nflow_rate_noise_seed,{},\nflow_rate_noise_corner,{},kHz\nend_time,{},us\n",
+                  "flow_rate_noise,{},\nflow_rate_noise_seed,{},\nflow_rate_noise_corner,{},kHz\nend_time,{},us\n"
+                  "starting_ripple,{},nm\nstarting_ripple_seed,{},\n",
                   jetRadius * 1e6, jetVelocity, forcingAngularFrequency / (2 * PI) / capillaryTime * 1e-3,
                   nozzleModulation, liquidDensity, surfaceTension, viscosity * 1e3, ohnesorgeNumber,
                   meanNozzleVelocity * meanNozzleVelocity, toMicroseconds, cellCount, pinchRadius * jetRadius * 1e9,
-                  flowRateNoise, flowRateNoiseSeed, flowRateNoiseCorner * 1e-3, endTime * toMicroseconds);
+                  flowRateNoise, flowRateNoiseSeed, flowRateNoiseCorner * 1e-3, endTime * toMicroseconds,
+                  startingRipple * 1e9, startingRippleSeed);
 }
 
 double secondsSince(chrono::steady_clock::time_point start) {
@@ -531,6 +569,7 @@ int main(int argc, char** argv) {
     cout << unitbuf;
     if (argc > 1) endTime = stod(argv[1]) * 1e-6 / capillaryTime;
     flowRateNoiseModes = synthesiseFlowRateNoise(endTime);
+    for (const NoiseMode& mode : synthesiseStartingRipple()) flowRateNoiseModes.push_back(mode);
 
     // ACOUSTIC STANDING WAVE: settings (acousticForcing.hpp), each one remote-controllable under its own name
     AcousticWaveSettings acousticSettings = demoAcousticWave;
@@ -558,6 +597,10 @@ int main(int argc, char** argv) {
                    ohnesorgeNumber, meanNozzleVelocity * meanNozzleVelocity, toMicroseconds,
                    forcingAngularFrequency / (2 * PI) / capillaryTime * 1e-3, cellCount, 100 * flowRateNoise)
          << describeAcousticWave(acousticWave) << "Output: " << runDirectory.string() << "\n";
+
+    if (startingRipple > 0.0)
+        cout << format("Starting ripple {:.3g} nm rms (thermal estimate for this liquid at 20 C: {:.3g} nm)\n", startingRipple * 1e9,
+                       1e9 * sqrt(1.380649e-23 * 293.15 / (2.0 * sqrt(2.0) * PI * PI * surfaceTension)));
 
     const auto start = chrono::steady_clock::now();
     auto jetIntegrator = buildJetIntegrator(hemisphericalInitialState(), acousticWave);
